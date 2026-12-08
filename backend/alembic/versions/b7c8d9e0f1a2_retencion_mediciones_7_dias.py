@@ -19,8 +19,29 @@ depends_on: Union[str, Sequence[str], None] = None
 def upgrade() -> None:
     # El simulador genera ~1 medicion/s por equipo; TimescaleDB borra por chunks completos
     # las mediciones de mas de 7 dias. Las incidencias no se tocan (quedan para consulta).
-    op.execute("SELECT add_retention_policy('mediciones', INTERVAL '7 days', if_not_exists => TRUE);")
+    # En PostgreSQL estandar (p. ej. Supabase sin TimescaleDB) se omite sin bloquear migraciones siguientes.
+    op.execute(
+        """
+        DO $$
+        BEGIN
+            PERFORM add_retention_policy('mediciones', INTERVAL '7 days', if_not_exists => TRUE);
+        EXCEPTION
+            WHEN OTHERS THEN
+                RAISE NOTICE 'Omitiendo politica de retencion TimescaleDB: %', SQLERRM;
+        END $$;
+        """
+    )
 
 
 def downgrade() -> None:
-    op.execute("SELECT remove_retention_policy('mediciones', if_exists => TRUE);")
+    op.execute(
+        """
+        DO $$
+        BEGIN
+            PERFORM remove_retention_policy('mediciones', if_exists => TRUE);
+        EXCEPTION
+            WHEN OTHERS THEN
+                RAISE NOTICE 'Omitiendo remocion de politica de retencion TimescaleDB: %', SQLERRM;
+        END $$;
+        """
+    )

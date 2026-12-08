@@ -12,6 +12,7 @@ from app.routers import incidencias
 from app.routers import en_vivo
 import asyncio
 from contextlib import asynccontextmanager
+from app.core.database import asegurar_esquema
 from app.services.en_vivo import loop_simulador
 from app.routers import ml
 
@@ -19,6 +20,7 @@ from app.routers import ml
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    await asyncio.to_thread(asegurar_esquema)
     tarea = asyncio.create_task(loop_simulador())
     yield
     tarea.cancel()
