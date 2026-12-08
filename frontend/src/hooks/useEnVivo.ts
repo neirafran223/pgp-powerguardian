@@ -35,10 +35,8 @@ export default function useEnVivo(handlers: Handlers) {
   useEffect(() => {
     const token = localStorage.getItem("token");
     if (!token) return;
-    // En produccion (Vercel) apunta directo a Render via VITE_API_URL; en local usa el proxy /api
-    const apiBase = (import.meta.env.VITE_API_URL || "/api").replace(/\/+$/, "");
     // EventSource reconecta solo si se corta la conexion
-    const es = new EventSource(`${apiBase}/en-vivo?token=${encodeURIComponent(token)}`);
+    const es = new EventSource(`/api/en-vivo?token=${encodeURIComponent(token)}`);
     es.addEventListener("medicion", (e) => ref.current.medicion?.(JSON.parse(e.data)));
     es.addEventListener("incidencia", (e) => ref.current.incidencia?.(JSON.parse(e.data)));
     es.addEventListener("critica", (e) => ref.current.critica?.(JSON.parse(e.data)));
