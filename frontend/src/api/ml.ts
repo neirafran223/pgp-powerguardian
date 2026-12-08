@@ -61,6 +61,25 @@ export const ejecutarPrediccionEquipo = async (
   return response.data;
 };
 
+export interface AnalisisLoteResponse {
+  equipo_id: number;
+  creadas: number;
+  total_historial: number;
+  modelo_version: string;
+}
+
+export const ejecutarAnalisisLote = async (
+  equipoId: number,
+  cantidad: number,
+  limpiarAnteriores = false,
+): Promise<AnalisisLoteResponse> => {
+  const response = await api.post<AnalisisLoteResponse>(
+    `/ml/predecir/${equipoId}/lote`,
+    { cantidad, limpiar_anteriores: limpiarAnteriores },
+  );
+  return response.data;
+};
+
 export interface EstadoModeloResponse {
   entrenado: boolean;
   modelo_version: string | null;

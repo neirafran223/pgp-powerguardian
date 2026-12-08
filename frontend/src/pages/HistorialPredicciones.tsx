@@ -18,6 +18,7 @@ import { IconoCortocircuito, IconoIncidencias, IconoParametros, IconoPrediccione
 import useMedicionEnVivo from "../hooks/useMedicionEnVivo";
 import {
   descargarReporte,
+  ejecutarAnalisisLote,
   ejecutarPrediccionEquipo,
   obtenerEstadoModelo,
   obtenerHistorialPredicciones,
@@ -100,6 +101,9 @@ export default function HistorialPredicciones() {
   const [estadoModelo, setEstadoModelo] = useState<EstadoModeloResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [predecindo, setPredecindo] = useState(false);
+  const [cantidadLote, setCantidadLote] = useState(30);
+  const [analizandoLote, setAnalizandoLote] = useState(false);
+  const [avisoLote, setAvisoLote] = useState<string | null>(null);
   const [descargando, setDescargando] = useState<FormatoReporte | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -133,8 +137,9 @@ export default function HistorialPredicciones() {
   }, []);
 
   const predecirAhora = async () => {
-    if (!equipoId || predecindo) return;
+    if (!equipoId || predecindo || analizandoLote) return;
     setPredecindo(true);
+    setAvisoLote(null);
     try {
       await ejecutarPrediccionEquipo(equipoId);
       cargar(true);
@@ -142,6 +147,24 @@ export default function HistorialPredicciones() {
       setError("No se pudo generar el análisis. Inténtalo de nuevo en unos minutos.");
     } finally {
       setPredecindo(false);
+    }
+  };
+
+  const predecirLote = async () => {
+    if (!equipoId || analizandoLote || predecindo) return;
+    const cantidad = Math.min(500, Math.max(1, Math.round(cantidadLote) || 1));
+    setCantidadLote(cantidad);
+    setAnalizandoLote(true);
+    setError(null);
+    setAvisoLote(null);
+    try {
+      const res = await ejecutarAnalisisLote(equipoId, cantidad);
+      setAvisoLote(`Se generaron ${res.creadas} análisis a partir de las mediciones recientes (total en historial: ${res.total_historial}).`);
+      cargar(true);
+    } catch {
+      setError("No se pudo ejecutar el lote de análisis. Verifica que el equipo tenga mediciones.");
+    } finally {
+      setAnalizandoLote(false);
     }
   };
 
@@ -162,7 +185,7 @@ export default function HistorialPredicciones() {
     () =>
       [...predicciones]
         .reverse()
-        .slice(-120)
+        .slice(-200)
         .map((p) => {
           const d = new Date(p.timestamp);
           return {
@@ -228,16 +251,54 @@ export default function HistorialPredicciones() {
           </button>
           <button
             onClick={predecirAhora}
-            disabled={!equipoId || predecindo}
+            disabled={!equipoId || predecindo || analizandoLote}
             style={{
               ...estiloBoton,
-              opacity: !equipoId || predecindo ? 0.6 : 1,
+              opacity: !equipoId || predecindo || analizandoLote ? 0.6 : 1,
               borderColor: "var(--accent)",
               color: "var(--accent)",
             }}
           >
             {predecindo ? "Analizando..." : "Analizar ahora"}
           </button>
+          <div style={{ display: "flex", alignItems: "center", gap: "6px" }}>
+            <label
+              htmlFor="cantidad-lote"
+              style={{ fontSize: "12px", color: "var(--txt3)" }}
+            >
+              Cantidad:
+            </label>
+            <input
+              id="cantidad-lote"
+              type="number"
+              min={1}
+              max={500}
+              value={cantidadLote}
+              onChange={(e) => setCantidadLote(Number(e.target.value))}
+              disabled={analizandoLote}
+              style={{
+                width: "68px",
+                padding: "4px 8px",
+                fontSize: "12px",
+                borderRadius: "4px",
+                border: "1px solid var(--border2)",
+                background: "var(--bg-card)",
+                color: "var(--txt1)",
+              }}
+            />
+            <button
+              onClick={predecirLote}
+              disabled={!equipoId || analizandoLote || predecindo}
+              style={{
+                ...estiloBoton,
+                opacity: !equipoId || analizandoLote || predecindo ? 0.6 : 1,
+                borderColor: "var(--accent)",
+                color: "var(--accent)",
+              }}
+            >
+              {analizandoLote ? "Analizando lote..." : `Analizar ${Math.min(500, Math.max(1, Math.round(cantidadLote) || 1))}`}
+            </button>
+          </div>
           <div style={{ marginLeft: "auto", display: "flex", gap: "8px" }}>
             <button
               onClick={() => descargar("excel")}
@@ -257,6 +318,7 @@ export default function HistorialPredicciones() {
         </div>
 
         {error && <div className="pgp-alert pgp-alert-info">{error}</div>}
+        {avisoLote && <div className="pgp-alert pgp-alert-info">{avisoLote}</div>}
         {loading && <div className="pgp-alert pgp-alert-info">Cargando historial de análisis...</div>}
 
         {/* Franja de KPIs */}

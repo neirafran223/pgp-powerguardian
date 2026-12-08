@@ -658,6 +658,88 @@ def _calcular_pendiente_normalizada(valores: np.ndarray, escala_referencia: floa
     return float(min(1.0, (pendiente * n) / escala_referencia))
 
 
+def _evaluar_riesgo_ventana(
+    matrices_features: np.ndarray,
+    severidades_if: np.ndarray,
+    clases_predichas: np.ndarray,
+    probas_todas: np.ndarray,
+    clases_modelo: list[Any],
+) -> Dict[str, Any]:
+    """Calcula score de riesgo [0, 1], nivel de alerta y horizonte estimado sobre una ventana cronologica."""
+    n_muestras = len(matrices_features)
+
+    pesos_severidad_clase = {
+        "normal": 0.0,
+        "fp_bajo": 0.45,
+        "thd_alto": 0.60,
+        "sobrecarga": 0.80,
+        "falla_critica": 1.00,
+    }
+    puntajes_clases = [pesos_severidad_clase.get(str(c), 0.75) for c in clases_predichas]
+    pesos_temporales = np.linspace(0.5, 1.5, n_muestras)
+    factor_proporcion_anomala = float(np.average(puntajes_clases, weights=pesos_temporales))
+    factor_severidad_if = float(np.average(severidades_if, weights=pesos_temporales))
+
+    # Indices en FEATURE_NAMES: 6=thd, 8=factor_potencia, 9=temperatura_gabinete, 10=desbalance_voltaje_pct
+    tendencia_thd = _calcular_pendiente_normalizada(matrices_features[:, 6], escala_referencia=5.0)
+    tendencia_temp = _calcular_pendiente_normalizada(matrices_features[:, 9], escala_referencia=10.0)
+    tendencia_desb = _calcular_pendiente_normalizada(matrices_features[:, 10], escala_referencia=3.0)
+    tendencia_fp = _calcular_pendiente_normalizada(-matrices_features[:, 8], escala_referencia=0.10)
+
+    factor_tendencia = float(
+        0.35 * tendencia_temp + 0.30 * tendencia_thd + 0.20 * tendencia_desb + 0.15 * tendencia_fp
+    )
+
+    ultima_proba = probas_todas[-1]
+    if "normal" in clases_modelo:
+        idx_normal = clases_modelo.index("normal")
+        factor_prob_actual = float(1.0 - ultima_proba[idx_normal])
+    else:
+        factor_prob_actual = 1.0
+
+    riesgo_bruto = (
+        0.35 * factor_proporcion_anomala
+        + 0.25 * factor_severidad_if
+        + 0.25 * factor_tendencia
+        + 0.15 * factor_prob_actual
+    )
+    riesgo_falla = float(np.clip(riesgo_bruto, 0.0, 1.0))
+
+    if riesgo_falla < 0.20:
+        nivel_alerta = "bajo"
+        horizonte_min = 720
+    elif riesgo_falla < 0.50:
+        nivel_alerta = "moderado"
+        horizonte_min = int(360 - ((riesgo_falla - 0.20) / 0.30) * 240)
+    elif riesgo_falla < 0.75:
+        nivel_alerta = "alto"
+        horizonte_min = int(120 - ((riesgo_falla - 0.50) / 0.25) * 95)
+    else:
+        nivel_alerta = "critico"
+        horizonte_min = max(2, int(25 - ((riesgo_falla - 0.75) / 0.25) * 23))
+
+    if factor_tendencia > 0.4:
+        factor_aceleracion = max(0.4, 1.0 - 0.5 * factor_tendencia)
+        horizonte_min = max(1, int(horizonte_min * factor_aceleracion))
+
+    valores_clases, conteos_clases = np.unique(clases_predichas[-min(10, n_muestras):], return_counts=True)
+    clase_predominante = str(valores_clases[int(np.argmax(conteos_clases))])
+
+    return {
+        "mediciones_analizadas": n_muestras,
+        "riesgo_falla": round(riesgo_falla, 4),
+        "nivel_alerta": nivel_alerta,
+        "horizonte_estimado_min": horizonte_min,
+        "clase_predominante_reciente": clase_predominante,
+        "factores_contribuyentes": {
+            "proporcion_anomala_ventana": round(factor_proporcion_anomala, 4),
+            "severidad_isolation_forest": round(factor_severidad_if, 4),
+            "tendencia_degradacion": round(factor_tendencia, 4),
+            "probabilidad_falla_instantanea": round(factor_prob_actual, 4),
+        },
+    }
+
+
 def calcular_riesgo_falla(
     db: Session,
     equipo_id: int,
@@ -689,117 +771,31 @@ def calcular_riesgo_falla(
     if not mediciones_recientes:
         raise ValueError(f"No existen mediciones registradas para el equipo {equipo_id}.")
 
-    # Ordenar cronologicamente de mas antigua a mas reciente para el calculo de pendientes
     mediciones_cronologicas = list(reversed(mediciones_recientes))
-    n_muestras = len(mediciones_cronologicas)
-
     matrices_features = np.vstack([extraer_features_medicion(m) for m in mediciones_cronologicas])
 
-    # Evaluacion masiva en Isolation Forest
     X_if_scaled = artefactos["scaler_if"].transform(matrices_features)
     scores_if = artefactos["isolation_forest"].decision_function(X_if_scaled)
     severidades_if = 1.0 / (1.0 + np.exp(5.0 * scores_if))
 
-    # Evaluacion masiva en Random Forest
     X_rf_scaled = artefactos["scaler_rf"].transform(matrices_features)
     rf_model: RandomForestClassifier = artefactos["random_forest"]
     clases_predichas = rf_model.predict(X_rf_scaled)
     probas_todas = rf_model.predict_proba(X_rf_scaled)
 
-    # Factor 1: Proporcion ponderada de estados anomalos en la ventana
-    pesos_severidad_clase = {
-        "normal": 0.0,
-        "fp_bajo": 0.45,
-        "thd_alto": 0.60,
-        "sobrecarga": 0.80,
-        "falla_critica": 1.00,
-    }
-    puntajes_clases = [pesos_severidad_clase.get(str(c), 0.75) for c in clases_predichas]
-    # Dar mayor peso a las mediciones mas recientes dentro de la ventana
-    pesos_temporales = np.linspace(0.5, 1.5, n_muestras)
-    factor_proporcion_anomala = float(np.average(puntajes_clases, weights=pesos_temporales))
-
-    # Factor 2: Severidad media de Isolation Forest
-    factor_severidad_if = float(np.average(severidades_if, weights=pesos_temporales))
-
-    # Factor 3: Tendencias temporales (pendientes de degradacion)
-    # Indices en FEATURE_NAMES: 6=thd, 8=factor_potencia, 9=temperatura_gabinete, 10=desbalance_voltaje_pct
-    serie_thd = matrices_features[:, 6]
-    serie_fp = matrices_features[:, 8]
-    serie_temp = matrices_features[:, 9]
-    serie_desb_v = matrices_features[:, 10]
-
-    tendencia_thd = _calcular_pendiente_normalizada(serie_thd, escala_referencia=5.0)
-    tendencia_temp = _calcular_pendiente_normalizada(serie_temp, escala_referencia=10.0)
-    tendencia_desb = _calcular_pendiente_normalizada(serie_desb_v, escala_referencia=3.0)
-    # Para factor de potencia penalizamos la caida (pendiente de -serie_fp)
-    tendencia_fp = _calcular_pendiente_normalizada(-serie_fp, escala_referencia=0.10)
-
-    factor_tendencia = float(
-        0.35 * tendencia_temp + 0.30 * tendencia_thd + 0.20 * tendencia_desb + 0.15 * tendencia_fp
+    evaluacion = _evaluar_riesgo_ventana(
+        matrices_features=matrices_features,
+        severidades_if=severidades_if,
+        clases_predichas=clases_predichas,
+        probas_todas=probas_todas,
+        clases_modelo=list(rf_model.classes_),
     )
-
-    # Factor 4: Probabilidad de estado no normal en la ultima medicion
-    clases_modelo = list(rf_model.classes_)
-    ultima_proba = probas_todas[-1]
-    if "normal" in clases_modelo:
-        idx_normal = clases_modelo.index("normal")
-        factor_prob_actual = float(1.0 - ultima_proba[idx_normal])
-    else:
-        factor_prob_actual = 1.0
-
-    # Calculo del score compuesto de riesgo [0.0000, 1.0000]
-    riesgo_bruto = (
-        0.35 * factor_proporcion_anomala
-        + 0.25 * factor_severidad_if
-        + 0.25 * factor_tendencia
-        + 0.15 * factor_prob_actual
-    )
-    riesgo_falla = float(np.clip(riesgo_bruto, 0.0, 1.0))
-
-    # Estimacion del horizonte temporal en minutos (horizonte_estimado_min)
-    # Cuanto mayor es el riesgo y la velocidad de degradacion, menor es el tiempo hasta la falla.
-    if riesgo_falla < 0.20:
-        nivel_alerta = "bajo"
-        horizonte_min = 720  # 12 horas (operacion estable)
-    elif riesgo_falla < 0.50:
-        nivel_alerta = "moderado"
-        # Interpolacion lineal entre 360 min y 120 min
-        horizonte_min = int(360 - ((riesgo_falla - 0.20) / 0.30) * 240)
-    elif riesgo_falla < 0.75:
-        nivel_alerta = "alto"
-        # Interpolacion lineal entre 120 min y 25 min
-        horizonte_min = int(120 - ((riesgo_falla - 0.50) / 0.25) * 95)
-    else:
-        nivel_alerta = "critico"
-        # Interpolacion lineal entre 25 min y 2 min
-        horizonte_min = max(2, int(25 - ((riesgo_falla - 0.75) / 0.25) * 23))
-
-    # Si hay pendiente de degradacion rapida, acortar el horizonte proporcionalmente
-    if factor_tendencia > 0.4:
-        factor_aceleracion = max(0.4, 1.0 - 0.5 * factor_tendencia)
-        horizonte_min = max(1, int(horizonte_min * factor_aceleracion))
-
-    # Determinar la clase predominante en las ultimas mediciones
-    valores_clases, conteos_clases = np.unique(clases_predichas[-min(10, n_muestras):], return_counts=True)
-    clase_predominante = str(valores_clases[int(np.argmax(conteos_clases))])
-
     version = artefactos["metadata"].get("modelo_version", MODELO_VERSION)
 
     return {
         "equipo_id": equipo_id,
         "timestamp_evaluacion": datetime.now(timezone.utc),
-        "mediciones_analizadas": n_muestras,
-        "riesgo_falla": round(riesgo_falla, 4),
-        "nivel_alerta": nivel_alerta,
-        "horizonte_estimado_min": horizonte_min,
-        "clase_predominante_reciente": clase_predominante,
-        "factores_contribuyentes": {
-            "proporcion_anomala_ventana": round(factor_proporcion_anomala, 4),
-            "severidad_isolation_forest": round(factor_severidad_if, 4),
-            "tendencia_degradacion": round(factor_tendencia, 4),
-            "probabilidad_falla_instantanea": round(factor_prob_actual, 4),
-        },
+        **evaluacion,
         "modelo_version": version,
     }
 
@@ -878,4 +874,102 @@ def ejecutar_prediccion_completa(
         "es_anomalia_aislada": res_anomalia["es_anomalia"],
         "score_anomalia": res_anomalia["score_anomalia"],
         "diagnostico": diagnostico,
+    }
+
+
+def analizar_lote_mediciones(
+    db: Session,
+    equipo_id: int,
+    cantidad: int = 30,
+    ventana_n: int = 30,
+    limpiar_anteriores: bool = False,
+) -> Dict[str, Any]:
+    """
+    Ejecuta el analisis ML sobre las ultimas `cantidad` mediciones de un equipo en una sola
+    pasada vectorizada y guarda todas las predicciones en predicciones_ml en una sola transaccion.
+    """
+    artefactos = cargar_modelos_desde_disco()
+    if not artefactos:
+        raise RuntimeError("El sistema de analisis aun no esta activado.")
+
+    total_necesario = cantidad + max(0, ventana_n - 1)
+    mediciones_recientes = (
+        db.query(Medicion)
+        .filter(Medicion.equipo_id == equipo_id)
+        .order_by(desc(Medicion.timestamp))
+        .limit(total_necesario)
+        .all()
+    )
+
+    if not mediciones_recientes:
+        raise ValueError(f"No existen mediciones registradas para el equipo {equipo_id}.")
+
+    if limpiar_anteriores:
+        db.query(PrediccionML).filter(PrediccionML.equipo_id == equipo_id).delete(
+            synchronize_session=False
+        )
+
+    mediciones_cronologicas = list(reversed(mediciones_recientes))
+    matrices_features = np.vstack([extraer_features_medicion(m) for m in mediciones_cronologicas])
+
+    X_if_scaled = artefactos["scaler_if"].transform(matrices_features)
+    if_model = artefactos["isolation_forest"]
+    preds_if = if_model.predict(X_if_scaled)
+    scores_if = if_model.decision_function(X_if_scaled)
+    severidades_if = 1.0 / (1.0 + np.exp(5.0 * scores_if))
+
+    X_rf_scaled = artefactos["scaler_rf"].transform(matrices_features)
+    rf_model: RandomForestClassifier = artefactos["random_forest"]
+    clases_predichas = rf_model.predict(X_rf_scaled)
+    probas_todas = rf_model.predict_proba(X_rf_scaled)
+    clases_modelo = list(rf_model.classes_)
+    version = artefactos["metadata"].get("modelo_version", MODELO_VERSION)
+
+    n_total = len(mediciones_cronologicas)
+    inicio_evaluacion = max(0, n_total - cantidad)
+    nuevas_predicciones: list[PrediccionML] = []
+
+    for idx in range(inicio_evaluacion, n_total):
+        inicio_ventana = max(0, idx - ventana_n + 1)
+        evaluacion = _evaluar_riesgo_ventana(
+            matrices_features=matrices_features[inicio_ventana : idx + 1],
+            severidades_if=severidades_if[inicio_ventana : idx + 1],
+            clases_predichas=clases_predichas[inicio_ventana : idx + 1],
+            probas_todas=probas_todas[inicio_ventana : idx + 1],
+            clases_modelo=clases_modelo,
+        )
+
+        clase_final = str(clases_predichas[idx])
+        probabilidad_final = float(np.max(probas_todas[idx]))
+        sev_actual = float(severidades_if[idx])
+
+        if clase_final == "normal" and int(preds_if[idx]) == -1 and sev_actual > 0.78:
+            clase_final = "falla_critica"
+            probabilidad_final = sev_actual
+
+        med = mediciones_cronologicas[idx]
+        nuevas_predicciones.append(
+            PrediccionML(
+                equipo_id=equipo_id,
+                timestamp=getattr(med, "timestamp", None) or datetime.now(timezone.utc),
+                clase_predicha=clase_final,
+                probabilidad=round(probabilidad_final, 4),
+                riesgo_falla=evaluacion["riesgo_falla"],
+                horizonte_estimado_min=evaluacion["horizonte_estimado_min"],
+                modelo_version=version,
+            )
+        )
+
+    db.add_all(nuevas_predicciones)
+    db.commit()
+
+    total_historial = (
+        db.query(PrediccionML).filter(PrediccionML.equipo_id == equipo_id).count()
+    )
+
+    return {
+        "equipo_id": equipo_id,
+        "creadas": len(nuevas_predicciones),
+        "total_historial": total_historial,
+        "modelo_version": version,
     }

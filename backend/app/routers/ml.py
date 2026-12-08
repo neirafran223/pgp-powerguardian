@@ -14,10 +14,13 @@ from app.schemas.prediccion_ml import (
     EstadoModeloResponse,
     EntrenamientoRequest,
     EntrenamientoResponse,
+    AnalisisLoteRequest,
+    AnalisisLoteResponse,
 )
 from app.services.detector_ml import (
     entrenar_modelos_con_historial,
     ejecutar_prediccion_completa,
+    analizar_lote_mediciones,
     calcular_riesgo_falla,
     obtener_estado_modelo,
     cargar_modelos_desde_disco,
@@ -114,6 +117,33 @@ def endpoint_predecir_equipo(
     )
 
     return PrediccionMLResponse(**resultado)
+
+
+@router.post(
+    "/predecir/{equipo_id}/lote",
+    response_model=AnalisisLoteResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Ejecutar analisis ML sobre una cantidad configurable de mediciones recientes",
+)
+def endpoint_predecir_lote(
+    equipo_id: int,
+    payload: AnalisisLoteRequest = AnalisisLoteRequest(),
+    db: Session = Depends(get_db),
+    current_user=Depends(get_current_user),
+):
+    try:
+        resultado = analizar_lote_mediciones(
+            db=db,
+            equipo_id=equipo_id,
+            cantidad=payload.cantidad,
+            ventana_n=30,
+            limpiar_anteriores=payload.limpiar_anteriores,
+        )
+        return AnalisisLoteResponse(**resultado)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc))
 
 
 @router.get(

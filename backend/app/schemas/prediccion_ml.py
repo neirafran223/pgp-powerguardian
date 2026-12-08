@@ -86,3 +86,15 @@ class EntrenamientoResponse(BaseModel):
     fecha_entrenamiento: str
     registros_utilizados: int
     metricas: Dict[str, Any]
+
+
+class AnalisisLoteRequest(BaseModel):
+    cantidad: int = Field(default=30, ge=1, le=500, description="Cantidad de mediciones recientes a analizar")
+    limpiar_anteriores: bool = Field(default=False, description="Si es True, reemplaza el historial previo del equipo")
+
+
+class AnalisisLoteResponse(BaseModel):
+    equipo_id: int
+    creadas: int
+    total_historial: int
+    modelo_version: str
